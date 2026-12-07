@@ -1,4 +1,19 @@
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: botuser
+      POSTGRES_PASSWORD: botpassword123
+      POSTGRES_DB: botdb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U botuser -d botdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
   bot:
     build: .
     env_file:
@@ -7,12 +22,15 @@ services:
       - ./data:/app/data
       - ./system_prompt.txt:/app/system_prompt.txt
     environment:
-      DB_PATH: /app/data/memory.db
-      # Point at the bundled SearXNG/Kroki services below (overrides .env so
-      # this works out of the box under `docker compose up`).
+      DATABASE_URL: postgresql://botuser:botpassword123@postgres:5432/botdb
       SEARXNG_URL: http://searxng:8080
       KROKI_URL: http://kroki:8000
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
     depends_on:
+      postgres:
+        condition: service_healthy
       searxng:
         condition: service_started
       kroki:
@@ -38,3 +56,6 @@ services:
   mermaid:
     image: yuzutech/kroki-mermaid:latest
     restart: unless-stopped
+
+volumes:
+  pgdata:

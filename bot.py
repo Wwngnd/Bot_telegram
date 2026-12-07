@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
 """
-Telegram Bot Kit - AI assistant bot powered by any OpenAI-compatible LLM + SearXNG web search.
+Telegram Bot Kit - AI assistant bot powered by Groq + Google Gemini + SearXNG + Kroki.
 
 Features:
-- Conversation memory per chat (SQLite): recent history + rolling summary.
-- Automatic web search via tool-calling (model decides when to search).
-- Runs 24x7 as a systemd service (long polling, no public webhook needed).
-
-Config is read from environment (see .env.example):
-  TELEGRAM_TOKEN   (required)  Telegram bot token from @BotFather
-  LLM_BASE_URL     OpenAI-compatible base URL, default http://127.0.0.1:11434/v1
-  LLM_MODEL        default llama3.1
-  SEARXNG_URL      default http://127.0.0.1:8888
-  DB_PATH          default ./memory.db
+- Conversation memory per chat (PostgreSQL + pgvector): recent history, rolling summary, vector memory.
+- Automatic tool-calling: web search, URL reader (public & local IP), image search, AI image gen,
+  diagrams (Kroki), documents, image edit, network tools.
+- Multimodal: Vision (Gemini Native API) + Voice Note transcription (Groq Whisper) + Gemini Embeddings.
+- Clean UX: Markdown-to-HTML formatting + automatic PNG table rendering (Pillow).
 """
 
 import os
 import re
 import json
+import html
 import time
 import uuid
 import base64
@@ -26,14 +22,20 @@ import signal
 import ipaddress
 import subprocess
 import logging
-import sqlite3
+import psycopg2
+from datetime import datetime
 from contextlib import closing
+from urllib.parse import quote, urlparse
 
 import httpx
 import numpy as np
+from dotenv import load_dotenv
 from telegram import (
-    Update, constants,
-    BotCommand, BotCommandScopeDefault, BotCommandScopeChat,
+    Update,
+    constants,
+    BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeChat,
 )
 from telegram.ext import (
     Application,
@@ -46,84 +48,86 @@ from telegram.ext import (
 
 import doc_extract  # local module: file text extractors + chunker
 
+load_dotenv()
+
 # ----------------------------- Config -----------------------------
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-# Any OpenAI-compatible endpoint: Ollama's /v1, OpenAI, Groq, OpenRouter, etc.
+
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "ollama")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.1")
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "openai/gpt-oss-20b")
+
+VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-flash-latest")
+VISION_API_KEY = os.environ.get("VISION_API_KEY", "")
+
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888").rstrip("/")
-DB_PATH = os.environ.get(
-    "DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory.db")
-)
-# Edit this file directly to change the bot's persona/instructions — re-read fresh
-# on every message (see get_system_prompt()), so no restart is needed.
-SYSTEM_PROMPT_PATH = os.environ.get(
-    "SYSTEM_PROMPT_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "system_prompt.txt"),
-)
+KROKI_URL = os.environ.get("KROKI_URL", "http://127.0.0.1:8001").rstrip("/")
 
-RECENT_MESSAGES = int(os.environ.get("RECENT_MESSAGES", "12"))   # how many turns kept verbatim in context
-SUMMARIZE_AFTER = int(os.environ.get("SUMMARIZE_AFTER", "24"))   # summarize once history grows past this
-MAX_TOOL_ITERS = int(os.environ.get("MAX_TOOL_ITERS", "6"))      # safety cap on tool-call loops
-SEARCH_RESULTS = int(os.environ.get("SEARCH_RESULTS", "5"))      # results pulled from SearXNG
-HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "120"))      # seconds per Ollama call
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATABASE_URL = os.environ["DATABASE_URL"]
+SYSTEM_PROMPT_PATH = os.environ.get("SYSTEM_PROMPT_PATH", os.path.join(BASE_DIR, "system_prompt.txt"))
+STAGING_DIR = os.path.join(BASE_DIR, ".staging")
 
-# Vector (long-term) memory — independently configurable since not every OpenAI-compatible
-# provider offers embeddings, and embedding dimensions vary by model.
-EMBED_BASE_URL = os.environ.get("EMBED_BASE_URL", LLM_BASE_URL).rstrip("/")
-EMBED_API_KEY = os.environ.get("EMBED_API_KEY", LLM_API_KEY)
-EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
-MEMORY_TOPK = int(os.environ.get("MEMORY_TOPK", "3"))           # how many past memories to recall
-MEMORY_MIN_SIM = float(os.environ.get("MEMORY_MIN_SIM", "0.60"))  # cosine similarity threshold (0-1)
-MEMORY_MAX_PER_CHAT = int(os.environ.get("MEMORY_MAX_PER_CHAT", "2000"))     # keep at most N newest memories per chat (0=unlimited)
-# nomic-embed-text is trained with task prefixes; using them sharpens retrieval quality.
-EMBED_QUERY_PREFIX = os.environ.get("EMBED_QUERY_PREFIX", "search_query: ")
-EMBED_DOC_PREFIX = os.environ.get("EMBED_DOC_PREFIX", "search_document: ")
+RECENT_MESSAGES = int(os.environ.get("RECENT_MESSAGES", "12"))
+SUMMARIZE_AFTER = int(os.environ.get("SUMMARIZE_AFTER", "24"))
+MAX_TOOL_ITERS = int(os.environ.get("MAX_TOOL_ITERS", "6"))
+SEARCH_RESULTS = int(os.environ.get("SEARCH_RESULTS", "5"))
+HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "120"))
 
-STAGING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".staging")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "gemini-embedding-001")
+MEMORY_TOPK = int(os.environ.get("MEMORY_TOPK", "3"))
+MEMORY_MIN_SIM = float(os.environ.get("MEMORY_MIN_SIM", "0.60"))
+MEMORY_MAX_PER_CHAT = int(os.environ.get("MEMORY_MAX_PER_CHAT", "2000"))
+
 SUPPORTED_UPLOAD = (".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md", ".png", ".jpg", ".jpeg")
-MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "20"))  # Telegram bot download limit ~20MB
-
-# "Chat with file": any user can upload a doc; the bot reads it (extract+embed) and answers
-# from it, scoped to that chat.
-CHATDOC_MAX_INGEST = int(os.environ.get("CHATDOC_MAX_INGEST", "150"))    # max chunks embedded per upload
-CHATDOC_MAX_PER_CHAT = int(os.environ.get("CHATDOC_MAX_PER_CHAT", "600"))  # cap stored chunks per chat
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "20"))
+CHATDOC_MAX_INGEST = int(os.environ.get("CHATDOC_MAX_INGEST", "150"))
+CHATDOC_MAX_PER_CHAT = int(os.environ.get("CHATDOC_MAX_PER_CHAT", "600"))
 CHATDOC_TOPK = int(os.environ.get("CHATDOC_TOPK", "5"))
 CHATDOC_MIN_SIM = float(os.environ.get("CHATDOC_MIN_SIM", "0.40"))
-# Admins: higher tier for sensitive commands (e.g. /restart_bot, /whois).
+
+DOC_TYPES = ("txt", "docx", "pptx", "pdf", "md", "csv", "json", "html")
+DOC_EXTS = tuple(f".{t}" for t in DOC_TYPES)
+
 ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_IDS", "").replace(";", ",").split(",")
     if x.strip().isdigit()
 }
 
+MD = constants.ParseMode.MARKDOWN
+START_TIME = time.time()
+
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
+)
+log = logging.getLogger("telegram-bot-kit")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 
 def is_admin(uid):
     return uid in ADMIN_IDS
 
-# ----------------------------- Bot info (static command content) -----------------------------
-# Edit these strings (or set your own persona in system_prompt.txt) to brand the bot.
-START_TIME = time.time()
+
+# ----------------------------- Bot Info & Prompt -----------------------------
 _DEFAULT_SKILL_TEXT = (
     "Here's what I can do 👇\n\n"
-    "• 🔍 Real-time web search — current news, prices, schedules, and other up-to-date topics.\n\n"
+    "• 🔍 Real-time web search & URL reader — current news, prices, and reading web links directly.\n\n"
     "• 💬 Conversation memory — I remember context from this session so you don't have to repeat yourself.\n\n"
     "• 📝 Text tasks — writing, summarizing, translation, brainstorming, editing, drafting messages.\n\n"
     "• 📄 Document Q&A — upload a file (PDF, Word, Excel, PowerPoint, txt, image) and ask about it.\n\n"
-    "• 🖼️ Vision & image tools — describe photos, search images, edit images, build diagrams.\n\n"
+    "• 🖼️ Vision & image tools — describe photos, generate AI images, search images, edit images, build diagrams.\n\n"
+    "• 🎙️ Voice notes — send a voice message and I'll transcribe and answer it.\n\n"
     "• 🛠️ Network diagnostics — ping, DNS, whois, subnet calculations.\n\n"
     "• ⚡ Available 24/7 on Telegram, fast responses."
 )
-# /name, /owner, /skill are config-driven (set via .env) — edit .env, not this file,
-# to rebrand the bot. BOT_SKILL supports \n for line breaks (e.g. "Line one\nLine two").
+
 INFO = {
     "name": os.environ.get("BOT_NAME", "🤖 *Telegram Bot Kit* — a generic AI assistant bot."),
     "owner": os.environ.get("BOT_OWNER", "👤 Owner: (set BOT_OWNER in .env)"),
     "skill": os.environ.get("BOT_SKILL", _DEFAULT_SKILL_TEXT).replace("\\n", "\n"),
 }
 
-# Fallback only — the live prompt is loaded from SYSTEM_PROMPT_PATH by get_system_prompt().
-# This keeps the bot working even if that file is ever missing or unreadable.
 _DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful AI assistant on Telegram. Answer clearly and honestly, "
     "in the same language the user writes in."
@@ -131,8 +135,7 @@ _DEFAULT_SYSTEM_PROMPT = (
 
 
 def get_system_prompt():
-    """Read the external prompt file fresh each call (hot-reload, no restart
-    needed to pick up edits). Falls back to the built-in default if missing."""
+    """Read the external prompt file fresh each call (hot-reload, no restart needed)."""
     try:
         with open(SYSTEM_PROMPT_PATH, "r", encoding="utf-8") as f:
             text = f.read().strip()
@@ -143,6 +146,7 @@ def get_system_prompt():
     return _DEFAULT_SYSTEM_PROMPT
 
 
+# ----------------------------- Tool Definitions -----------------------------
 TOOLS = [
     {
         "type": "function",
@@ -158,6 +162,24 @@ TOOLS = [
                     "query": {"type": "string", "description": "kata kunci pencarian"}
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "baca_url",
+            "description": (
+                "Buka dan baca isi teks dari sebuah link/URL website secara langsung (termasuk web SPA/Vercel "
+                "dan IP lokal). Gunakan setiap kali user mengirim link (http/https) dan meminta dibaca, dirangkum, "
+                "atau dianalisis isinya."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL lengkap diawali http:// atau https://"}
+                },
+                "required": ["url"],
             },
         },
     },
@@ -184,10 +206,7 @@ TOOLS = [
             "name": "buat_diagram",
             "description": (
                 "Buat diagram topologi jaringan/arsitektur (Graphviz DOT) atau flowchart/alur proses "
-                "(Mermaid) dari deskripsi user, lalu kirim sebagai gambar. Gunakan ini (bukan "
-                "web_image_search) saat user minta DIBUATKAN diagram spesifik sesuai kebutuhan mereka "
-                "(topologi jaringan mereka, alur proses tertentu) — bukan mencari gambar contoh yang "
-                "sudah ada di internet."
+                "(Mermaid) dari deskripsi user, lalu kirim sebagai gambar."
             ),
             "parameters": {
                 "type": "object",
@@ -218,9 +237,7 @@ TOOLS = [
             "name": "buat_dokumen",
             "description": (
                 "Buat file dokumen (txt, docx, pptx, pdf, md, csv, json, atau html) dari konten yang kamu "
-                "susun sendiri, lalu kirim ke user sebagai file. Gunakan saat user minta dibuatkan laporan/"
-                "ringkasan/proposal/dokumentasi/data dalam bentuk FILE yang bisa diunduh/diedit — bukan "
-                "cuma jawaban di chat biasa."
+                "susun sendiri, lalu kirim ke user sebagai file."
             ),
             "parameters": {
                 "type": "object",
@@ -233,15 +250,11 @@ TOOLS = [
                     "konten": {
                         "type": "string",
                         "description": (
-                            "Isi dokumen. Formatnya beda tergantung tipe:\n"
-                            "- txt/docx/pptx/pdf/md: format sederhana — baris diawali '# ' = heading utama, "
-                            "'## ' = sub-heading, '- ' = bullet point, baris kosong = pisah paragraf. "
-                            "Untuk pptx, tiap heading ('# '/'## ') memulai slide baru.\n"
-                            "- csv: tulis langsung sebagai CSV valid (baris pertama = header, kolom "
-                            "dipisah koma).\n"
-                            "- json: tulis langsung sebagai JSON valid.\n"
-                            "- html: tulis langsung sebagai HTML (boleh cuma fragment body, tidak perlu "
-                            "<html>/<head> lengkap)."
+                            "Isi dokumen:\n"
+                            "- txt/docx/pptx/pdf/md: '# ' heading utama, '## ' sub-heading, '- ' bullet.\n"
+                            "- csv: CSV valid (baris pertama = header).\n"
+                            "- json: JSON valid.\n"
+                            "- html: HTML valid."
                         ),
                     },
                 },
@@ -254,32 +267,24 @@ TOOLS = [
         "function": {
             "name": "edit_gambar",
             "description": (
-                "Edit gambar TERAKHIR di chat ini (foto yang baru diupload, diagram yang baru dibuat, "
-                "atau hasil edit sebelumnya) — crop, resize, rotate, atau tempel teks/watermark. Ini "
-                "edit TEKNIS/MEKANIS saja (bukan mengubah isi/konten gambar secara AI)."
+                "Edit gambar TERAKHIR di chat ini (crop, resize, rotate, atau tempel teks/watermark)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "aksi": {"type": "string", "enum": ["crop", "resize", "rotate", "teks"]},
-                    "resize_lebar": {"type": "integer", "description": "lebar baru dalam pixel (aksi resize)"},
-                    "resize_tinggi": {
-                        "type": "integer",
-                        "description": "tinggi baru dalam pixel (aksi resize, opsional — proporsional kalau kosong)",
-                    },
-                    "rotate_derajat": {
-                        "type": "number",
-                        "description": "derajat rotasi searah jarum jam (aksi rotate)",
-                    },
-                    "crop_kiri": {"type": "number", "description": "persen dipotong dari kiri, 0-100 (aksi crop)"},
-                    "crop_atas": {"type": "number", "description": "persen dipotong dari atas, 0-100 (aksi crop)"},
-                    "crop_kanan": {"type": "number", "description": "persen dipotong dari kanan, 0-100 (aksi crop)"},
-                    "crop_bawah": {"type": "number", "description": "persen dipotong dari bawah, 0-100 (aksi crop)"},
-                    "teks": {"type": "string", "description": "teks watermark/anotasi (aksi teks)"},
+                    "resize_lebar": {"type": "integer", "description": "lebar baru dalam pixel"},
+                    "resize_tinggi": {"type": "integer", "description": "tinggi baru dalam pixel (opsional)"},
+                    "rotate_derajat": {"type": "number", "description": "derajat rotasi searah jarum jam"},
+                    "crop_kiri": {"type": "number", "description": "persen dipotong dari kiri (0-100)"},
+                    "crop_atas": {"type": "number", "description": "persen dipotong dari atas (0-100)"},
+                    "crop_kanan": {"type": "number", "description": "persen dipotong dari kanan (0-100)"},
+                    "crop_bawah": {"type": "number", "description": "persen dipotong dari bawah (0-100)"},
+                    "teks": {"type": "string", "description": "teks watermark/anotasi"},
                     "posisi": {
                         "type": "string",
                         "enum": ["atas-kiri", "atas-kanan", "bawah-kiri", "bawah-kanan", "tengah"],
-                        "description": "posisi teks (aksi teks), default bawah-kanan",
+                        "description": "posisi teks, default bawah-kanan",
                     },
                 },
                 "required": ["aksi"],
@@ -290,32 +295,61 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "network_tool",
-            "description": (
-                "Alat diagnostik jaringan: ping, dns (resolve hostname), whois, atau subnet "
-                "(hitung network/broadcast/range dari CIDR). Read-only, hasil langsung ditampilkan."
-            ),
+            "description": "Alat diagnostik jaringan: ping, dns, whois, atau subnet (CIDR).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "aksi": {"type": "string", "enum": ["ping", "dns", "whois", "subnet"]},
-                    "target": {
-                        "type": "string",
-                        "description": "hostname/IP (ping/dns/whois) atau CIDR mis. '10.0.0.0/24' (subnet)",
-                    },
+                    "target": {"type": "string", "description": "hostname/IP atau CIDR mis. '10.0.0.0/24'"},
                 },
                 "required": ["aksi", "target"],
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "buat_gambar",
+            "description": (
+                "Generate gambar baru menggunakan AI (text-to-image) berdasarkan deskripsi user. "
+                "Gunakan saat user meminta dibuatkan ilustrasi, foto, poster, atau gambar kreatif."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Deskripsi detail gambar dalam bahasa Inggris agar hasil AI maksimal.",
+                    }
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kerjakan_web",
+            "description": (
+                "Buka website di browser otomatis (Playwright), login jika diminta, "
+                "kerjakan soal/form yang ada di halaman tersebut menggunakan AI, lalu kirim screenshot hasilnya."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL lengkap website"},
+                    "username": {"type": "string", "description": "Username atau email login (opsional)"},
+                    "password": {"type": "string", "description": "Password login (opsional)"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
 ]
 
-KROKI_URL = os.environ.get("KROKI_URL", "http://127.0.0.1:8001").rstrip("/")
-DOC_TYPES = ("txt", "docx", "pptx", "pdf", "md", "csv", "json", "html")
-DOC_EXTS = tuple(f".{t}" for t in DOC_TYPES)
 
-
+# ----------------------------- Document Builders -----------------------------
 def _parse_doc_blocks(konten):
-    """Split a lightweight-markdown content string into (kind, text) blocks."""
     blocks = []
     for line in (konten or "").splitlines():
         s = line.strip()
@@ -418,7 +452,7 @@ def _build_csv(judul, konten, path):
 
 
 def _build_json(judul, konten, path):
-    parsed = json.loads(konten)  # raises ValueError if invalid -> caller reports back to the model
+    parsed = json.loads(konten)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(parsed, f, indent=2, ensure_ascii=False)
 
@@ -427,7 +461,7 @@ def _build_html(judul, konten, path):
     body = konten.strip()
     if "<html" not in body.lower():
         body = (
-            f"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            f'<!DOCTYPE html><html><head><meta charset="utf-8">'
             f"<title>{judul}</title></head><body><h1>{judul}</h1>\n{body}\n</body></html>"
         )
     with open(path, "w", encoding="utf-8") as f:
@@ -435,7 +469,6 @@ def _build_html(judul, konten, path):
 
 
 def build_document(tipe, judul, konten, out_dir):
-    """Build a document file of the given type. Returns the local file path."""
     os.makedirs(out_dir, exist_ok=True)
     safe_name = re.sub(r"[^\w\-]+", "_", judul).strip("_")[:50] or "dokumen"
     path = os.path.join(out_dir, f"{safe_name}_{int(time.time())}_{uuid.uuid4().hex[:6]}.{tipe}")
@@ -447,19 +480,19 @@ def build_document(tipe, judul, konten, out_dir):
     return path
 
 
-# ----------------------------- Image editing (mechanical, not AI) -----------------------------
-LAST_IMAGE = {}  # chat_id -> local path of the most recent bot-owned image (upload/diagram/edit)
+# ----------------------------- Image & Network Utilities -----------------------------
+LAST_IMAGE = {}
 
 
 def register_last_image(chat_id, path):
     LAST_IMAGE[chat_id] = path
 
 
-def edit_image(chat_id, aksi, resize_lebar=None, resize_tinggi=None, rotate_derajat=None,
-                crop_kiri=None, crop_atas=None, crop_kanan=None, crop_bawah=None,
-                teks=None, posisi="bawah-kanan"):
-    """Apply a mechanical edit (crop/resize/rotate/text-overlay) to the chat's last
-    bot-owned image. Returns the new local PNG path."""
+def edit_image(
+    chat_id, aksi, resize_lebar=None, resize_tinggi=None, rotate_derajat=None,
+    crop_kiri=None, crop_atas=None, crop_kanan=None, crop_bawah=None,
+    teks=None, posisi="bawah-kanan",
+):
     from PIL import Image, ImageDraw, ImageFont
 
     src = LAST_IMAGE.get(chat_id)
@@ -515,13 +548,10 @@ def edit_image(chat_id, aksi, resize_lebar=None, resize_tinggi=None, rotate_dera
     return out_path
 
 
-# ----------------------------- network utility tools -----------------------------
 NET_TARGET_RE = re.compile(r"^[a-zA-Z0-9.\-:_/]+$")
 
 
 def network_tool(aksi, target):
-    """ping / dns / whois / subnet — read-only diagnostics, no external paid API.
-    Target is validated against a strict charset before ever reaching subprocess."""
     target = (target or "").strip()
     if not target:
         raise ValueError("target kosong.")
@@ -545,16 +575,11 @@ def network_tool(aksi, target):
         raise ValueError("target mengandung karakter yang tidak diizinkan.")
 
     if aksi == "ping":
-        r = subprocess.run(
-            ["ping", "-c", "4", "-W", "2", target], capture_output=True, text=True, timeout=15
-        )
+        r = subprocess.run(["ping", "-c", "4", "-W", "2", target], capture_output=True, text=True, timeout=15)
         return (r.stdout or r.stderr or "Tidak ada output.").strip()[:2500]
-
     if aksi == "dns":
         r = subprocess.run(["dig", "+short", target], capture_output=True, text=True, timeout=10)
-        out = r.stdout.strip()
-        return out or "Tidak ada hasil DNS (kemungkinan domain tidak resolve)."
-
+        return r.stdout.strip() or "Tidak ada hasil DNS (kemungkinan domain tidak resolve)."
     if aksi == "whois":
         r = subprocess.run(["whois", target], capture_output=True, text=True, timeout=15)
         return (r.stdout or r.stderr or "Tidak ada hasil whois.").strip()[:3000]
@@ -563,13 +588,12 @@ def network_tool(aksi, target):
 
 
 async def kroki_render(tipe, kode):
-    """Render diagram source to PNG bytes via a self-hosted Kroki instance.
-    Returns (png_bytes, None) on success or (None, error_message) on failure."""
     url = f"{KROKI_URL}/{tipe}/png"
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(url, content=kode.encode("utf-8"),
-                                      headers={"Content-Type": "text/plain"})
+            resp = await client.post(
+                url, content=kode.encode("utf-8"), headers={"Content-Type": "text/plain"}
+            )
         if resp.status_code != 200:
             return None, f"Kroki error {resp.status_code}: {resp.text[:200]}"
         return resp.content, None
@@ -577,139 +601,180 @@ async def kroki_render(tipe, kode):
         return None, str(e)
 
 
-logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
-)
-log = logging.getLogger("telegram-bot-kit")
+async def generate_ai_image(prompt: str):
+    """Generate gambar via Gemini API, otomatis fallback ke Pollinations.ai (gratis)."""
+    if VISION_API_KEY:
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": VISION_API_KEY,
+        }
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                if r.status_code == 200:
+                    parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    for p in parts:
+                        inline = p.get("inlineData") or p.get("inline_data")
+                        if inline and inline.get("data"):
+                            return base64.b64decode(inline["data"]), None
+                else:
+                    log.warning("Gemini image error %s, beralih ke Pollinations.ai...", r.status_code)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Gemini image exception (%s), beralih ke Pollinations.ai...", e)
+
+    try:
+        poll_url = f"https://image.pollinations.ai/prompt/{quote(prompt)}?width=1024&height=1024&nologo=true"
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            r = await client.get(poll_url)
+            if r.status_code == 200 and r.content:
+                return r.content, None
+            return None, f"Pollinations error {r.status_code}"
+    except Exception as e:  # noqa: BLE001
+        return None, str(e)
 
 
-# ----------------------------- Storage (SQLite) -----------------------------
+# ----------------------------- Storage (PostgreSQL + pgvector) -----------------------------
+def _get_conn():
+    return psycopg2.connect(DATABASE_URL)
+
+
+def _to_pgvec(emb) -> str:
+    """Konversi numpy array atau bytes float32 menjadi format string vector pgvector."""
+    if isinstance(emb, (bytes, bytearray, memoryview)):
+        arr = np.frombuffer(emb, dtype=np.float32)
+    else:
+        arr = np.asarray(emb, dtype=np.float32)
+    return "[" + ",".join(f"{float(x):.6f}" for x in arr) + "]"
+
+
 def db_init():
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute(
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        cur.execute(
             """CREATE TABLE IF NOT EXISTS messages(
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   chat_id INTEGER NOT NULL,
-                   role    TEXT    NOT NULL,
-                   content TEXT    NOT NULL,
-                   ts      REAL    NOT NULL)"""
+                   id      SERIAL PRIMARY KEY,
+                   chat_id BIGINT NOT NULL,
+                   role    TEXT   NOT NULL,
+                   content TEXT   NOT NULL,
+                   ts      DOUBLE PRECISION NOT NULL)"""
         )
-        con.execute(
+        cur.execute(
             """CREATE TABLE IF NOT EXISTS summaries(
-                   chat_id INTEGER PRIMARY KEY,
+                   chat_id BIGINT PRIMARY KEY,
                    summary TEXT NOT NULL,
-                   updated REAL NOT NULL)"""
+                   updated DOUBLE PRECISION NOT NULL)"""
         )
-        con.execute(
+        cur.execute(
             """CREATE TABLE IF NOT EXISTS memories(
-                   id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                   chat_id   INTEGER NOT NULL,
-                   text      TEXT    NOT NULL,
-                   embedding BLOB    NOT NULL,
-                   ts        REAL    NOT NULL)"""
+                   id        SERIAL PRIMARY KEY,
+                   chat_id   BIGINT NOT NULL,
+                   text      TEXT   NOT NULL,
+                   embedding vector NOT NULL,
+                   ts        DOUBLE PRECISION NOT NULL)"""
         )
-        con.execute(
+        cur.execute(
             """CREATE TABLE IF NOT EXISTS chat_docs(
-                   id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                   chat_id   INTEGER NOT NULL,
-                   name      TEXT    NOT NULL,
+                   id        SERIAL PRIMARY KEY,
+                   chat_id   BIGINT NOT NULL,
+                   name      TEXT   NOT NULL,
                    chunk_idx INTEGER,
-                   text      TEXT    NOT NULL,
-                   embedding BLOB    NOT NULL,
-                   ts        REAL    NOT NULL)"""
+                   text      TEXT   NOT NULL,
+                   embedding vector NOT NULL,
+                   ts        DOUBLE PRECISION NOT NULL)"""
         )
-        con.execute("CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, id)")
-        con.execute(
+        cur.execute(
             """CREATE TABLE IF NOT EXISTS seen_users(
-                   telegram_id INTEGER PRIMARY KEY,
+                   telegram_id BIGINT PRIMARY KEY,
                    name        TEXT,
                    username    TEXT,
-                   first_seen  REAL,
-                   last_seen   REAL,
+                   first_seen  DOUBLE PRECISION,
+                   last_seen   DOUBLE PRECISION,
                    msg_count   INTEGER DEFAULT 0)"""
         )
-        con.execute("CREATE INDEX IF NOT EXISTS idx_chatdoc ON chat_docs(chat_id, id)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_mem_chat ON memories(chat_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_chatdoc ON chat_docs(chat_id, id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_mem_chat ON memories(chat_id)")
         con.commit()
 
 
 def db_add_message(chat_id, role, content):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute(
-            "INSERT INTO messages(chat_id, role, content, ts) VALUES (?,?,?,?)",
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            "INSERT INTO messages(chat_id, role, content, ts) VALUES (%s, %s, %s, %s)",
             (chat_id, role, content, time.time()),
         )
         con.commit()
 
 
 def db_recent(chat_id, limit):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        rows = con.execute(
-            "SELECT role, content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            "SELECT role, content FROM messages WHERE chat_id=%s ORDER BY id DESC LIMIT %s",
             (chat_id, limit),
-        ).fetchall()
+        )
+        rows = cur.fetchall()
     return [{"role": r, "content": c} for r, c in reversed(rows)]
 
 
 def db_count(chat_id):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        return con.execute(
-            "SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)
-        ).fetchone()[0]
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM messages WHERE chat_id=%s", (chat_id,))
+        return cur.fetchone()[0]
 
 
 def db_get_summary(chat_id):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        row = con.execute(
-            "SELECT summary FROM summaries WHERE chat_id=?", (chat_id,)
-        ).fetchone()
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute("SELECT summary FROM summaries WHERE chat_id=%s", (chat_id,))
+        row = cur.fetchone()
     return row[0] if row else ""
 
 
 def db_set_summary(chat_id, summary):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute(
-            """INSERT INTO summaries(chat_id, summary, updated) VALUES(?,?,?)
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            """INSERT INTO summaries(chat_id, summary, updated) VALUES(%s, %s, %s)
                ON CONFLICT(chat_id) DO UPDATE SET
-                   summary=excluded.summary, updated=excluded.updated""",
+                   summary=EXCLUDED.summary, updated=EXCLUDED.updated""",
             (chat_id, summary, time.time()),
         )
         con.commit()
 
 
 def db_prune_older(chat_id, keep):
-    """Delete all but the most recent `keep` messages for a chat."""
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute(
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
             """DELETE FROM messages
-               WHERE chat_id=? AND id NOT IN (
-                   SELECT id FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?)""",
+               WHERE chat_id=%s AND id NOT IN (
+                   SELECT id FROM messages WHERE chat_id=%s ORDER BY id DESC LIMIT %s)""",
             (chat_id, chat_id, keep),
         )
         con.commit()
 
 
 def db_reset(chat_id):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
-        con.execute("DELETE FROM summaries WHERE chat_id=?", (chat_id,))
-        con.execute("DELETE FROM memories WHERE chat_id=?", (chat_id,))
-        con.execute("DELETE FROM chat_docs WHERE chat_id=?", (chat_id,))
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute("DELETE FROM messages WHERE chat_id=%s", (chat_id,))
+        cur.execute("DELETE FROM summaries WHERE chat_id=%s", (chat_id,))
+        cur.execute("DELETE FROM memories WHERE chat_id=%s", (chat_id,))
+        cur.execute("DELETE FROM chat_docs WHERE chat_id=%s", (chat_id,))
         con.commit()
 
 
 def db_touch_user(uid, name, username):
-    """Record that a user interacted with the bot (for the /users seen-list)."""
     now = time.time()
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute(
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
             """INSERT INTO seen_users(telegram_id, name, username, first_seen, last_seen, msg_count)
-               VALUES(?,?,?,?,?,1)
+               VALUES(%s, %s, %s, %s, %s, 1)
                ON CONFLICT(telegram_id) DO UPDATE SET
-                   name=COALESCE(excluded.name, seen_users.name),
-                   username=COALESCE(excluded.username, seen_users.username),
-                   last_seen=excluded.last_seen,
+                   name=COALESCE(EXCLUDED.name, seen_users.name),
+                   username=COALESCE(EXCLUDED.username, seen_users.username),
+                   last_seen=EXCLUDED.last_seen,
                    msg_count=seen_users.msg_count + 1""",
             (uid, name, username, now, now),
         )
@@ -717,132 +782,110 @@ def db_touch_user(uid, name, username):
 
 
 def db_list_users(limit=100):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        return con.execute(
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
             "SELECT telegram_id, name, username, last_seen, msg_count FROM seen_users "
-            "ORDER BY last_seen DESC LIMIT ?",
+            "ORDER BY last_seen DESC LIMIT %s",
             (limit,),
-        ).fetchall()
+        )
+        return cur.fetchall()
 
 
 def db_add_memory(chat_id, text, emb):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.execute(
-            "INSERT INTO memories(chat_id, text, embedding, ts) VALUES (?,?,?,?)",
-            (chat_id, text, np.asarray(emb, dtype=np.float32).tobytes(), time.time()),
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            "INSERT INTO memories(chat_id, text, embedding, ts) VALUES (%s, %s, %s::vector, %s)",
+            (chat_id, text, _to_pgvec(emb), time.time()),
         )
-        # Size cap: keep only the newest MEMORY_MAX_PER_CHAT memories per chat.
         if MEMORY_MAX_PER_CHAT > 0:
-            con.execute(
-                """DELETE FROM memories WHERE chat_id=? AND id NOT IN (
-                       SELECT id FROM memories WHERE chat_id=? ORDER BY id DESC LIMIT ?)""",
+            cur.execute(
+                """DELETE FROM memories WHERE chat_id=%s AND id NOT IN (
+                       SELECT id FROM memories WHERE chat_id=%s ORDER BY id DESC LIMIT %s)""",
                 (chat_id, chat_id, MEMORY_MAX_PER_CHAT),
             )
         con.commit()
 
 
 def db_search_memory(chat_id, query_emb, k=MEMORY_TOPK, min_sim=MEMORY_MIN_SIM, exclude_texts=()):
-    """Return up to k stored memory texts most similar (cosine) to query_emb."""
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        rows = con.execute(
-            "SELECT text, embedding FROM memories WHERE chat_id=?", (chat_id,)
-        ).fetchall()
-    if not rows:
-        return []
-    q = np.asarray(query_emb, dtype=np.float32)
-    qn = q / (np.linalg.norm(q) + 1e-8)
+    qvec = _to_pgvec(query_emb)
     exclude = set(exclude_texts)
-    scored = []
-    for text, blob in rows:
-        if text in exclude:
-            continue
-        v = np.frombuffer(blob, dtype=np.float32)
-        if v.shape != q.shape:
-            continue
-        sim = float(np.dot(qn, v / (np.linalg.norm(v) + 1e-8)))
-        if sim >= min_sim:
-            scored.append((sim, text))
-    scored.sort(reverse=True)
-    return [t for _, t in scored[:k]]
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            """SELECT text, 1 - (embedding <=> %s::vector) AS sim
+               FROM memories
+               WHERE chat_id=%s AND 1 - (embedding <=> %s::vector) >= %s
+               ORDER BY embedding <=> %s::vector
+               LIMIT %s""",
+            (qvec, chat_id, qvec, min_sim, qvec, k + len(exclude)),
+        )
+        rows = cur.fetchall()
+    return [t for t, _ in rows if t not in exclude][:k]
 
 
 def db_add_chat_doc(chat_id, name, rows):
-    """Store an uploaded doc's chunks for a chat. rows = [(chunk_idx, text, emb_bytes), ...].
-    Caps the per-chat chunk count so storage stays light."""
     if not rows:
         return
     now = time.time()
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        con.executemany(
-            "INSERT INTO chat_docs(chat_id, name, chunk_idx, text, embedding, ts) VALUES (?,?,?,?,?,?)",
-            [(chat_id, name, idx, txt, blob, now) for idx, txt, blob in rows],
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO chat_docs(chat_id, name, chunk_idx, text, embedding, ts) "
+            "VALUES (%s, %s, %s, %s, %s::vector, %s)",
+            [(chat_id, name, idx, txt, _to_pgvec(blob), now) for idx, txt, blob in rows],
         )
         if CHATDOC_MAX_PER_CHAT > 0:
-            con.execute(
-                """DELETE FROM chat_docs WHERE chat_id=? AND id NOT IN (
-                       SELECT id FROM chat_docs WHERE chat_id=? ORDER BY id DESC LIMIT ?)""",
+            cur.execute(
+                """DELETE FROM chat_docs WHERE chat_id=%s AND id NOT IN (
+                       SELECT id FROM chat_docs WHERE chat_id=%s ORDER BY id DESC LIMIT %s)""",
                 (chat_id, chat_id, CHATDOC_MAX_PER_CHAT),
             )
         con.commit()
 
 
 def db_latest_chat_doc_name(chat_id):
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        row = con.execute(
-            "SELECT name FROM chat_docs WHERE chat_id=? ORDER BY id DESC LIMIT 1", (chat_id,)
-        ).fetchone()
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            "SELECT name FROM chat_docs WHERE chat_id=%s ORDER BY id DESC LIMIT 1", (chat_id,)
+        )
+        row = cur.fetchone()
     return row[0] if row else None
 
 
 def db_chat_doc_head(chat_id, name=None, limit=15):
-    """First `limit` chunks of an uploaded doc (latest one if name omitted) — good for summaries."""
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
+    with closing(_get_conn()) as con, con.cursor() as cur:
         if name is None:
-            row = con.execute(
-                "SELECT name FROM chat_docs WHERE chat_id=? ORDER BY id DESC LIMIT 1", (chat_id,)
-            ).fetchone()
+            cur.execute(
+                "SELECT name FROM chat_docs WHERE chat_id=%s ORDER BY id DESC LIMIT 1", (chat_id,)
+            )
+            row = cur.fetchone()
             if not row:
                 return []
             name = row[0]
-        rows = con.execute(
-            "SELECT text, name FROM chat_docs WHERE chat_id=? AND name=? ORDER BY chunk_idx LIMIT ?",
+        cur.execute(
+            "SELECT text, name FROM chat_docs WHERE chat_id=%s AND name=%s ORDER BY chunk_idx LIMIT %s",
             (chat_id, name, limit),
-        ).fetchall()
-    return [(t, n) for t, n in rows]
+        )
+        return cur.fetchall()
 
 
 def db_search_chat_docs(chat_id, query_emb, k=CHATDOC_TOPK, min_sim=CHATDOC_MIN_SIM):
-    """Cosine search over this chat's uploaded docs; return up to k (text, name)."""
-    with closing(sqlite3.connect(DB_PATH, timeout=30)) as con:
-        rows = con.execute(
-            "SELECT text, name, embedding FROM chat_docs WHERE chat_id=?", (chat_id,)
-        ).fetchall()
-    if not rows:
-        return []
-    q = np.asarray(query_emb, dtype=np.float32)
-    qn = q / (np.linalg.norm(q) + 1e-8)
-    scored = []
-    for text, name, blob in rows:
-        v = np.frombuffer(blob, dtype=np.float32)
-        if v.shape != q.shape:
-            continue
-        sim = float(np.dot(qn, v / (np.linalg.norm(v) + 1e-8)))
-        if sim >= min_sim:
-            scored.append((sim, text, name))
-    scored.sort(reverse=True)
-    return [(t, n) for _, t, n in scored[:k]]
+    qvec = _to_pgvec(query_emb)
+    with closing(_get_conn()) as con, con.cursor() as cur:
+        cur.execute(
+            """SELECT text, name
+               FROM chat_docs
+               WHERE chat_id=%s AND 1 - (embedding <=> %s::vector) >= %s
+               ORDER BY embedding <=> %s::vector
+               LIMIT %s""",
+            (chat_id, qvec, min_sim, qvec, k),
+        )
+        return cur.fetchall()
 
 
-
-
-# ----------------------------- External calls -----------------------------
+# ----------------------------- External AI, Search & URL Reader -----------------------------
 async def searxng_search(query, n=SEARCH_RESULTS):
-    """Query SearXNG JSON API and return a compact text block of results."""
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.get(
-                f"{SEARXNG_URL}/search", params={"q": query, "format": "json"}
-            )
+            r = await client.get(f"{SEARXNG_URL}/search", params={"q": query, "format": "json"})
             r.raise_for_status()
             data = r.json()
     except Exception as e:  # noqa: BLE001
@@ -861,8 +904,134 @@ async def searxng_search(query, n=SEARCH_RESULTS):
     return "\n".join(lines)
 
 
+def _is_local_host(hostname: str) -> bool:
+    """Cek apakah hostname adalah IP lokal (192.168.x.x, 10.x.x.x, 172.16-31.x.x) atau localhost."""
+    if not hostname:
+        return False
+    h = hostname.lower()
+    if h in ("localhost", "host.docker.internal") or h.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _strip_html(raw_html: str) -> str:
+    """Bersihkan tag HTML, script, dan style agar menjadi teks biasa."""
+    text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", raw_html)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+async def fetch_url_text(url: str, max_chars: int = 12000) -> str:
+    """Ambil isi teks web: httpx langsung untuk IP lokal, Jina Reader untuk URL publik."""
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return "URL tidak valid, harus diawali http:// atau https://."
+
+    parsed = urlparse(url)
+    hostname = parsed.hostname or ""
+    is_local = _is_local_host(hostname)
+
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True, verify=not is_local) as client:
+            if is_local:
+                target = url
+                if hostname in ("localhost", "127.0.0.1"):
+                    target = url.replace(f"://{hostname}", "://host.docker.internal", 1)
+                r = await client.get(target)
+                r.raise_for_status()
+                content_type = r.headers.get("content-type", "").lower()
+                text = _strip_html(r.text) if "html" in content_type else r.text.strip()
+            else:
+                r = await client.get(
+                    f"https://r.jina.ai/{url}",
+                    headers={"Accept": "text/plain"},
+                )
+                r.raise_for_status()
+                text = r.text.strip()
+
+        if not text:
+            return "Halaman berhasil dibuka tetapi tidak ada teks yang terbaca."
+        return text[:max_chars]
+    except Exception as e:  # noqa: BLE001
+        log.warning("fetch_url_text error (%s): %s", url, e)
+        return f"Gagal membuka URL: {e}"
+
+async def run_web_automation(chat_id: int, url: str, username: str = "", password: str = ""):
+    """Buka web dengan Playwright, login (jika ada), jawab soal via AI, dan ambil screenshot hasil."""
+    from playwright.async_api import async_playwright
+
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    shot_path = os.path.join(STAGING_DIR, f"web_{chat_id}_{int(time.time())}.png")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        page = await browser.new_page(viewport={"width": 1280, "height": 800})
+        try:
+            await page.goto(url, wait_until="networkidle", timeout=45000)
+
+            # 1. Isi form login otomatis jika username & password diberikan
+            if username and password:
+                user_input = page.locator("input[type='text'], input[type='email'], input[name*='user'], input[name*='email']").first
+                pass_input = page.locator("input[type='password']").first
+                if await user_input.count() > 0 and await pass_input.count() > 0:
+                    await user_input.fill(username)
+                    await pass_input.fill(password)
+                    submit_btn = page.locator("button[type='submit'], input[type='submit'], button:has-text('Login'), button:has-text('Masuk')").first
+                    if await submit_btn.count() > 0:
+                        await submit_btn.click()
+                        await page.wait_for_load_state("networkidle", timeout=30000)
+
+            # 2. Loop pengerjaan soal (maksimal 20 soal)
+            for _ in range(20):
+                body_text = (await page.inner_text("body")).strip()
+                prompt = (
+                    "Kamu adalah agen automasi web. Berikut teks halaman saat ini:\n\n"
+                    f"{body_text[:4000]}\n\n"
+                    "Jika ada soal pilihan ganda, balas HANYA dengan teks persis dari opsi jawaban yang benar "
+                    "(atau huruf opsinya). Jika ujian sudah selesai / menampilkan skor, balas persis: SELESAI."
+                )
+                resp = await llm_chat([{"role": "user", "content": prompt}])
+                ans = ((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+
+                if "SELESAI" in ans.upper() or not ans:
+                    break
+
+                opt = page.get_by_text(ans, exact=False).first
+                if await opt.count() > 0:
+                    await opt.click()
+                    await asyncio.sleep(0.5)
+
+                next_btn = page.locator(
+                    "button:has-text('Selanjutnya'), button:has-text('Next'), "
+                    "button:has-text('Lanjut'), button:has-text('Selesai'), button:has-text('Submit')"
+                ).first
+                if await next_btn.count() > 0:
+                    await next_btn.click()
+                    await asyncio.sleep(1)
+                else:
+                    break
+
+            await page.screenshot(path=shot_path, full_page=True)
+            return shot_path, "Proses automasi selesai. Screenshot hasil sudah diambil."
+        except Exception as e:  # noqa: BLE001
+            try:
+                await page.screenshot(path=shot_path, full_page=True)
+                return shot_path, f"Terhenti karena error: {e}"
+            except Exception:  # noqa: BLE001
+                return None, f"Gagal menjalankan browser: {e}"
+        finally:
+            await browser.close()
+
+
 async def searxng_image_search(query, n=5):
-    """Query SearXNG image search; return up to n (img_url, title) tuples."""
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             r = await client.get(
@@ -882,47 +1051,276 @@ async def searxng_image_search(query, n=5):
             continue
         low = src.lower()
         if low.endswith(".svg") or any(b in low for b in bad):
-            continue  # skip UI icons / vector junk
+            continue
         out.append((src, (res.get("title") or "").strip()[:80]))
         if len(out) >= n:
             break
     return out
 
 
-async def llm_chat(messages, tools=None):
-    """Call any OpenAI-compatible /chat/completions endpoint. Returns the raw JSON
-    response; use choices[0]["message"] to get the assistant turn."""
-    payload = {"model": LLM_MODEL, "messages": messages, "stream": False}
+def _has_image(messages):
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
+
+
+GEMINI_THOUGHT_SIGS = {}
+
+
+async def _call_gemini_native(messages, tools=None):
+    """Panggil endpoint native Gemini dengan dukungan Vision + Function Calling (TOOLS)."""
+    system_texts = []
+    contents = []
+    tool_id_to_name = {}
+    native_tool_ids = set()
+
+    def _append_turn(role_name, parts_list):
+        if not parts_list:
+            return
+        if contents and contents[-1]["role"] == role_name:
+            contents[-1]["parts"].extend(parts_list)
+        else:
+            contents.append({"role": role_name, "parts": parts_list})
+
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content")
+
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                system_texts.append(content.strip())
+            continue
+
+        if role == "assistant":
+            parts = []
+            if isinstance(content, str) and content.strip():
+                parts.append({"text": content})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function", {}) or {}
+                fn_name = fn.get("name", "")
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        args_dict = json.loads(raw_args)
+                    except Exception:  # noqa: BLE001
+                        args_dict = {}
+                else:
+                    args_dict = raw_args or {}
+                tc_id = tc.get("id")
+                if tc_id:
+                    tool_id_to_name[tc_id] = fn_name
+
+                sig = GEMINI_THOUGHT_SIGS.get(tc_id)
+                if sig:
+                    native_tool_ids.add(tc_id)
+                    parts.append({
+                        "functionCall": {"name": fn_name, "args": args_dict},
+                        "thoughtSignature": sig,
+                    })
+                else:
+                    parts.append({
+                        "text": f"[Memanggil tool {fn_name}: {json.dumps(args_dict, ensure_ascii=False)}]"
+                    })
+            _append_turn("model", parts)
+            continue
+
+        if role == "tool":
+            tc_id = m.get("tool_call_id")
+            fn_name = tool_id_to_name.get(tc_id, "tool")
+            if tc_id in native_tool_ids:
+                parts = [{
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": {"result": str(content or "")},
+                    }
+                }]
+            else:
+                parts = [{"text": f"[Hasil tool {fn_name}]: {content or ''}"}]
+            _append_turn("user", parts)
+            continue
+
+        parts = []
+        if isinstance(content, str):
+            if content.strip():
+                parts.append({"text": content})
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append({"text": part["text"]})
+                elif isinstance(part, dict) and part.get("type") == "image_url":
+                    url = part["image_url"]["url"]
+                    b64_data = url.split(",", 1)[1] if "," in url else url
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": b64_data,
+                        }
+                    })
+        _append_turn("user", parts)
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{VISION_MODEL}:generateContent"
+    headers = {
+        "Content-Type": "application/json",
+        "X-goog-api-key": VISION_API_KEY,
+    }
+    payload = {"contents": contents}
+    if system_texts:
+        payload["system_instruction"] = {"parts": [{"text": "\n\n".join(system_texts)}]}
     if tools:
-        payload["tools"] = tools
-    headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
+        payload["tools"] = [{
+            "function_declarations": [
+                t["function"] for t in tools if t.get("type") == "function"
+            ]
+        }]
+
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        r = await client.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
+        r = await client.post(url, json=payload, headers=headers)
+        if r.status_code >= 400:
+            log.error("Gemini API error %s: %s", r.status_code, r.text[:500])
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+
+    resp_parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    text_chunks = []
+    tool_calls = []
+
+    if len(GEMINI_THOUGHT_SIGS) > 200:
+        GEMINI_THOUGHT_SIGS.clear()
+
+    for p in resp_parts:
+        if "text" in p:
+            text_chunks.append(p["text"])
+        elif "functionCall" in p:
+            fc = p["functionCall"]
+            call_id = f"call_{uuid.uuid4().hex[:8]}"
+            if p.get("thoughtSignature"):
+                GEMINI_THOUGHT_SIGS[call_id] = p["thoughtSignature"]
+            tool_calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": fc.get("name", ""),
+                    "arguments": json.dumps(fc.get("args") or {}),
+                },
+            })
+
+    msg_out = {"role": "assistant", "content": "\n".join(text_chunks).strip()}
+    if tool_calls:
+        msg_out["tool_calls"] = tool_calls
+    return {"choices": [{"message": msg_out}]}
+
+
+async def llm_chat(messages, tools=None, tool_choice=None):
+    """Foto -> Gemini. Teks -> 1. Groq utama -> 2. Groq cadangan -> 3. Gemini (fallback terakhir)."""
+    if _has_image(messages):
+        for attempt in range(2):
+            try:
+                return await _call_gemini_native(
+                    messages, tools=None if tool_choice == "none" else tools
+                )
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (429, 500, 502, 503):
+                    log.warning("Gemini Vision error %s (percobaan %d/2)...", e.response.status_code, attempt + 1)
+                    if attempt == 0:
+                        await asyncio.sleep(2)
+                        continue
+                else:
+                    raise
+
+        log.warning("Gemini Vision masih gagal, beralih ke Groq Vision...")
+        headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
+        payload = {
+            "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+            "messages": messages,
+            "stream": False,
+        }
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            r = await client.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
+            r.raise_for_status()
+            return r.json()
+
+    headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
+    groq_models = [LLM_MODEL]
+    if FALLBACK_MODEL and FALLBACK_MODEL != LLM_MODEL:
+        groq_models.append(FALLBACK_MODEL)
+
+    last_err = None
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        for model_name in groq_models:
+            payload = {"model": model_name, "messages": messages, "stream": False}
+            if tools:
+                payload["tools"] = tools
+                if tool_choice:
+                    payload["tool_choice"] = tool_choice
+            try:
+                r = await client.post(f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
+                if r.status_code >= 400 and r.status_code not in (429, 500, 502, 503):
+                    log.error("Groq API error %s (%s): %s", r.status_code, model_name, r.text[:500])
+                r.raise_for_status()
+                return r.json()
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code
+                if status in (429, 500, 502, 503):
+                    log.warning("Groq model %s error %s, mencoba fallback...", model_name, status)
+                    last_err = e
+                    continue
+                raise
+            except httpx.RequestError as e:
+                log.warning("Groq model %s network error (%s), mencoba fallback...", model_name, e)
+                last_err = e
+                continue
+
+    if VISION_API_KEY:
+        log.warning("Semua model Groq gagal (%s), beralih ke Gemini (%s)...", last_err, VISION_MODEL)
+        return await _call_gemini_native(messages, tools=None if tool_choice == "none" else tools)
+
+    raise last_err
+
+
+async def transcribe_audio(file_path: str) -> str:
+    """Transkrip pesan suara (.ogg/.mp3) menggunakan Groq whisper-large-v3-turbo."""
+    headers = {"Authorization": f"Bearer {LLM_API_KEY}"}
+    with open(file_path, "rb") as f:
+        files = {"file": (os.path.basename(file_path), f, "audio/ogg")}
+        data = {"model": "whisper-large-v3-turbo"}
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.post(
+                f"{LLM_BASE_URL}/audio/transcriptions",
+                headers=headers,
+                files=files,
+                data=data,
+            )
+            r.raise_for_status()
+            return (r.json().get("text") or "").strip()
 
 
 async def embed(text, task=None):
-    """Return a float32 embedding for text, or None on failure (graceful fallback).
-
-    task="query"  -> prefix for a search query
-    task="document" -> prefix for stored content
-    """
-    if task == "query":
-        text = EMBED_QUERY_PREFIX + text
-    elif task == "document":
-        text = EMBED_DOC_PREFIX + text
+    """Generate embedding vektor menggunakan Google Gemini API (hemat RAM lokal)."""
+    if not VISION_API_KEY:
+        return None
+    model = EMBED_MODEL
+    if model == "nomic-embed-text":
+        model = "gemini-embedding-001"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent"
+    headers = {
+        "Content-Type": "application/json",
+        "X-goog-api-key": VISION_API_KEY,
+    }
+    task_type = "RETRIEVAL_QUERY" if task == "query" else "RETRIEVAL_DOCUMENT"
+    payload = {
+        "model": f"models/{model}",
+        "content": {"parts": [{"text": text}]},
+        "taskType": task_type,
+    }
     try:
-        headers = {"Authorization": f"Bearer {EMBED_API_KEY}"}
         async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post(
-                f"{EMBED_BASE_URL}/embeddings",
-                json={"model": EMBED_MODEL, "input": text},
-                headers=headers,
-            )
+            r = await client.post(url, json=payload, headers=headers)
             r.raise_for_status()
-            data = r.json().get("data") or []
-            vec = data[0].get("embedding") if data else None
+            vec = (r.json().get("embedding") or {}).get("values")
         if not vec:
             return None
         return np.asarray(vec, dtype=np.float32)
@@ -931,12 +1329,11 @@ async def embed(text, task=None):
         return None
 
 
-# ----------------------------- Core logic -----------------------------
+# ----------------------------- Core Reply Logic -----------------------------
 async def generate_reply(chat_id, user_text, images=None):
     summary = db_get_summary(chat_id)
     history = db_recent(chat_id, RECENT_MESSAGES)
 
-    # Vector (long-term) memory + per-chat uploaded documents: recall by semantic similarity.
     query_emb = await embed(user_text, task="query")
     recalled = []
     chatdoc_hits = []
@@ -944,7 +1341,6 @@ async def generate_reply(chat_id, user_text, images=None):
         recent_texts = {m["content"] for m in history}
         recalled = db_search_memory(chat_id, query_emb, exclude_texts=recent_texts)
 
-        # Uploaded-file RAG ("chat with file") — available to EVERYONE, scoped to this chat.
         if db_latest_chat_doc_name(chat_id):
             ql2 = user_text.lower()
             if re.search(
@@ -955,44 +1351,45 @@ async def generate_reply(chat_id, user_text, images=None):
             else:
                 chatdoc_hits = db_search_chat_docs(chat_id, query_emb)
 
-    # Media to attach to the reply: web image search results are added later by the tool handler.
     media = []
+    today_str = datetime.now().strftime("%A, %d %B %Y")
+    messages = [{"role": "system", "content": f"{get_system_prompt()}\n\nTanggal hari ini: {today_str}."}]
 
-    messages = [{"role": "system", "content": get_system_prompt()}]
     if summary:
-        messages.append(
-            {"role": "system", "content": f"Ringkasan percakapan sebelumnya:\n{summary}"}
-        )
+        messages.append({"role": "system", "content": f"Ringkasan percakapan sebelumnya:\n{summary}"})
     if recalled:
         block = "\n".join(f"- {t}" for t in recalled)
-        messages.append(
-            {
-                "role": "system",
-                "content": (
-                    "Ingatan relevan dari percakapan lampau (pakai kalau membantu, "
-                    "abaikan kalau tidak relevan):\n" + block
-                ),
-            }
-        )
+        messages.append({
+            "role": "system",
+            "content": (
+                "Ingatan relevan dari percakapan lampau (pakai kalau membantu, "
+                "abaikan kalau tidak relevan):\n" + block
+            ),
+        })
+
     messages.extend(history)
-    # Put the uploaded-file content LAST (highest salience) so it overrides any earlier
-    # turn where the bot wrongly claimed it couldn't read files.
+
     if chatdoc_hits:
         doc_block = "\n\n".join(f"[Dokumen: {name}]\n{txt}" for txt, name in chatdoc_hits)
-        messages.append(
-            {
-                "role": "system",
-                "content": (
-                    "PENTING: user mengunggah file di chat ini dan ISINYA TERSEDIA di bawah — kamu "
-                    "BISA membacanya. Abaikan pernyataanmu sebelumnya (jika ada) yang bilang tidak "
-                    "bisa membaca/akses file; itu keliru. Jawab/rangkum berdasarkan isi ini dan sebut "
-                    "nama filenya:\n\n" + doc_block
-                ),
-            }
-        )
-    user_msg = {"role": "user", "content": user_text}
+        messages.append({
+            "role": "system",
+            "content": (
+                "PENTING: user mengunggah file di chat ini dan ISINYA TERSEDIA di bawah — kamu "
+                "BISA membacanya. Jawab/rangkum berdasarkan isi ini dan sebut nama filenya:\n\n"
+                + doc_block
+            ),
+        })
+
     if images:
-        user_msg["images"] = images
+        content = [{"type": "text", "text": user_text}]
+        for b64 in images:
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
+        user_msg = {"role": "user", "content": content}
+    else:
+        user_msg = {"role": "user", "content": user_text}
     messages.append(user_msg)
 
     db_add_message(chat_id, "user", user_text)
@@ -1006,14 +1403,11 @@ async def generate_reply(chat_id, user_text, images=None):
         tool_calls = msg.get("tool_calls")
 
         if tool_calls:
-            # Echo back the assistant turn that requested the tools, then the results.
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": msg.get("content", "") or "",
-                    "tool_calls": tool_calls,
-                }
-            )
+            messages.append({
+                "role": "assistant",
+                "content": msg.get("content", "") or "",
+                "tool_calls": tool_calls,
+            })
             for tc in tool_calls:
                 fn = tc.get("function", {}) or {}
                 name = fn.get("name")
@@ -1023,23 +1417,36 @@ async def generate_reply(chat_id, user_text, images=None):
                         args = json.loads(args)
                     except Exception:  # noqa: BLE001
                         args = {}
+
                 if name == "web_search":
                     query = args.get("query", "")
                     log.info("chat %s web_search: %s", chat_id, query)
                     result = await searxng_search(query)
+                elif name == "baca_url":
+                    target_url = args.get("url", "")
+                    log.info("chat %s baca_url: %s", chat_id, target_url)
+                    result = await fetch_url_text(target_url)
+                elif name == "kerjakan_web":
+                    target_url = args.get("url", "")
+                    uname = args.get("username", "")
+                    pwd = args.get("password", "")
+                    log.info("chat %s kerjakan_web: %s", chat_id, target_url)
+                    shot_path, info = await run_web_automation(chat_id, target_url, uname, pwd)
+                    if shot_path:
+                        media.append((shot_path, "📸 Hasil automasi web"))
+                        register_last_image(chat_id, shot_path)
+                    result = info
                 elif name == "web_image_search":
                     query = args.get("query", "")
                     log.info("chat %s web_image_search: %s", chat_id, query)
                     imgs = await searxng_image_search(query)
                     for url, title in imgs:
                         media.append((url, f"🌐 {title}" if title else "🌐 gambar"))
-                    if imgs:
-                        result = (
-                            f"{len(imgs)} gambar untuk '{query}' SUDAH dikirim ke user. "
-                            "Beri keterangan singkat saja; JANGAN menempelkan URL gambar di teks jawaban."
-                        )
-                    else:
-                        result = "Tidak ada gambar yang ditemukan."
+                    result = (
+                        f"{len(imgs)} gambar untuk '{query}' SUDAH dikirim ke user. "
+                        "Beri keterangan singkat saja; JANGAN menempelkan URL gambar di teks jawaban."
+                        if imgs else "Tidak ada gambar yang ditemukan."
+                    )
                 elif name == "buat_diagram":
                     tipe = args.get("tipe", "")
                     kode = args.get("kode", "")
@@ -1069,16 +1476,14 @@ async def generate_reply(chat_id, user_text, images=None):
                     konten = args.get("konten", "")
                     log.info("chat %s buat_dokumen: %s / %s", chat_id, tipe, judul)
                     if tipe not in DOC_TYPES:
-                        result = "Tipe dokumen tidak valid, harus txt/docx/pptx/pdf."
+                        result = "Tipe dokumen tidak valid."
                     else:
                         try:
-                            path = await asyncio.to_thread(
-                                build_document, tipe, judul, konten, STAGING_DIR
-                            )
+                            path = await asyncio.to_thread(build_document, tipe, judul, konten, STAGING_DIR)
                             media.append((path, f"📄 {judul}.{tipe}"))
                             result = (
                                 f"Dokumen '{judul}.{tipe}' SUDAH dibuat dan dikirim ke user sebagai file. "
-                                "Beri keterangan singkat saja; JANGAN menempelkan isi dokumen mentah lagi di teks jawaban."
+                                "Beri keterangan singkat saja."
                             )
                         except Exception as e:  # noqa: BLE001
                             log.exception("buat_dokumen failed")
@@ -1097,10 +1502,7 @@ async def generate_reply(chat_id, user_text, images=None):
                             teks=args.get("teks"), posisi=args.get("posisi", "bawah-kanan"),
                         )
                         media.append((path, "🖼️ gambar diedit"))
-                        result = (
-                            "Gambar SUDAH diedit dan dikirim ke user sebagai foto baru. "
-                            "Beri keterangan singkat saja."
-                        )
+                        result = "Gambar SUDAH diedit dan dikirim ke user sebagai foto baru. Beri keterangan singkat."
                     except Exception as e:  # noqa: BLE001
                         result = f"Gagal mengedit gambar: {e}"
                 elif name == "network_tool":
@@ -1111,31 +1513,49 @@ async def generate_reply(chat_id, user_text, images=None):
                         result = await asyncio.to_thread(network_tool, aksi, target)
                     except Exception as e:  # noqa: BLE001
                         result = f"Gagal menjalankan {aksi}: {e}"
+                elif name == "buat_gambar":
+                    prompt = args.get("prompt", "")
+                    log.info("chat %s buat_gambar: %s", chat_id, prompt)
+                    img_bytes, err = await generate_ai_image(prompt)
+                    if err:
+                        result = f"Gagal membuat gambar AI: {err}"
+                    else:
+                        os.makedirs(STAGING_DIR, exist_ok=True)
+                        path = os.path.join(
+                            STAGING_DIR, f"gen_{chat_id}_{int(time.time())}_{uuid.uuid4().hex[:6]}.png"
+                        )
+                        with open(path, "wb") as f:
+                            f.write(img_bytes)
+                        media.append((path, "🎨 gambar AI"))
+                        register_last_image(chat_id, path)
+                        result = (
+                            "Gambar AI SUDAH dibuat dan dikirim ke user. "
+                            "Beri keterangan singkat saja; JANGAN menempelkan URL atau kode gambar."
+                        )
                 else:
                     result = f"(tool tidak dikenal: {name})"
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", ""),
-                        "content": result,
-                    }
-                )
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", ""),
+                    "content": result,
+                })
             continue
 
-        # No tool call -> final answer.
         content = (msg.get("content") or "").strip()
         if content:
             db_add_message(chat_id, "assistant", content)
             await maybe_summarize(chat_id)
         return (content or "(maaf, jawaban kosong)", media[:6])
 
-    fallback = "Maaf, terlalu banyak langkah pencarian. Coba pertanyaan yang lebih spesifik ya."
-    db_add_message(chat_id, "assistant", fallback)
-    return (fallback, media[:6])
+    data = await llm_chat(messages, tools=TOOLS, tool_choice="none")
+    msg = (data.get("choices") or [{}])[0].get("message", {}) or {}
+    final = (msg.get("content") or "").strip() or "Maaf, pencarian belum menemukan hasil yang pas."
+    db_add_message(chat_id, "assistant", final)
+    return (final, media[:6])
 
 
 async def maybe_summarize(chat_id):
-    """When history grows large, fold older messages into a rolling summary and prune them."""
     if db_count(chat_id) < SUMMARIZE_AFTER:
         return
     history = db_recent(chat_id, 10_000)
@@ -1164,44 +1584,187 @@ async def maybe_summarize(chat_id):
         log.info("chat %s summarized; pruned to last %d messages", chat_id, RECENT_MESSAGES)
 
 
-# ----------------------------- Telegram handlers -----------------------------
-async def keep_typing(bot, chat_id, stop: asyncio.Event):
-    """Send 'typing...' every few seconds until stopped (cloud replies can take a while)."""
-    while not stop.is_set():
+# ----------------------------- Formatting & Media Delivery -----------------------------
+def _render_table_png(table_lines: list[str]) -> str:
+    """Render tabel Markdown menjadi gambar PNG rapi menggunakan Pillow."""
+    import textwrap
+    from PIL import Image, ImageDraw, ImageFont
+
+    rows = []
+    for line in table_lines:
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        clean = [re.sub(r"\*\*|`", "", c) for c in cells]
+        rows.append(clean)
+
+    if len(rows) >= 2 and all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in rows[1] if c):
+        rows.pop(1)
+
+    num_cols = max(len(r) for r in rows)
+    for r in rows:
+        r.extend([""] * (num_cols - len(r)))
+
+    try:
+        font_reg = ImageFont.truetype("DejaVuSans.ttf", 18)
+        font_bold = ImageFont.truetype("DejaVuSans-Bold.ttf", 18)
+    except Exception:  # noqa: BLE001
+        font_reg = ImageFont.load_default()
+        font_bold = font_reg
+
+    max_chars_per_col = max(18, min(38, 95 // num_cols))
+    pad_x, pad_y, line_gap = 16, 12, 6
+    dummy_draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+
+    def _measure(txt, fnt):
+        bb = dummy_draw.textbbox((0, 0), txt or " ", font=fnt)
+        return bb[2] - bb[0], bb[3] - bb[1]
+
+    wrapped_rows = []
+    col_widths = [80] * num_cols
+    row_heights = []
+
+    for r_idx, r in enumerate(rows):
+        fnt = font_bold if r_idx == 0 else font_reg
+        w_cells = []
+        max_h = 0
+        for c_idx, cell in enumerate(r):
+            lines_c = textwrap.wrap(cell, width=max_chars_per_col) or [""]
+            w_cells.append(lines_c)
+            cell_h = 0
+            for ln in lines_c:
+                lw, lh = _measure(ln, fnt)
+                col_widths[c_idx] = max(col_widths[c_idx], lw + pad_x * 2)
+                cell_h += lh + line_gap
+            max_h = max(max_h, cell_h - line_gap + pad_y * 2)
+        wrapped_rows.append(w_cells)
+        row_heights.append(max_h)
+
+    margin = 16
+    img_w = sum(col_widths) + margin * 2
+    img_h = sum(row_heights) + margin * 2
+
+    img = Image.new("RGB", (img_w, img_h), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    y = margin
+    for r_idx, w_cells in enumerate(wrapped_rows):
+        rh = row_heights[r_idx]
+        x = margin
+        fnt = font_bold if r_idx == 0 else font_reg
+
+        if r_idx == 0:
+            bg, fg = (30, 58, 138), (255, 255, 255)
+        elif r_idx % 2 == 1:
+            bg, fg = (255, 255, 255), (30, 41, 59)
+        else:
+            bg, fg = (241, 245, 249), (30, 41, 59)
+
+        for c_idx, lines_c in enumerate(w_cells):
+            cw = col_widths[c_idx]
+            draw.rectangle([x, y, x + cw, y + rh], fill=bg, outline=(203, 213, 225), width=1)
+            ty = y + pad_y
+            for ln in lines_c:
+                draw.text((x + pad_x, ty), ln, fill=fg, font=fnt)
+                _, lh = _measure(ln, fnt)
+                ty += lh + line_gap
+            x += cw
+        y += rh
+
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    out_path = os.path.join(STAGING_DIR, f"table_{int(time.time())}_{uuid.uuid4().hex[:6]}.png")
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def extract_table_images(text: str) -> tuple[str, list[str]]:
+    lines = text.splitlines()
+    new_lines = []
+    table_paths = []
+    i = 0
+    while i < len(lines):
+        if (
+            "|" in lines[i]
+            and i + 1 < len(lines)
+            and re.match(r"^\s*\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$", lines[i + 1])
+        ):
+            tbl = [lines[i], lines[i + 1]]
+            i += 2
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                tbl.append(lines[i])
+                i += 1
+            try:
+                path = _render_table_png(tbl)
+                table_paths.append(path)
+                new_lines.append("_(Lihat tabel pada gambar di bawah)_")
+            except Exception as e:  # noqa: BLE001
+                log.warning("table PNG render failed: %s", e)
+                new_lines.extend(tbl)
+        else:
+            new_lines.append(lines[i])
+            i += 1
+    return "\n".join(new_lines), table_paths
+
+
+def md_to_telegram_html(text: str) -> str:
+    """Konversi Markdown dasar menjadi HTML yang didukung Telegram."""
+    code_blocks = []
+
+    def _save_block(m):
+        code = html.escape(m.group(2).strip("\n"))
+        code_blocks.append(f"<pre><code>{code}</code></pre>")
+        return f"@@CODEBLOCK{len(code_blocks) - 1}@@"
+
+    text = re.sub(r"```(\w*)\n?(.*?)```", _save_block, text, flags=re.DOTALL)
+
+    inline_codes = []
+
+    def _save_inline(m):
+        code = html.escape(m.group(1))
+        inline_codes.append(f"<code>{code}</code>")
+        return f"@@INLINECODE{len(inline_codes) - 1}@@"
+
+    text = re.sub(r"`([^`\n]+)`", _save_inline, text)
+    text = html.escape(text)
+
+    text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", text)
+    text = re.sub(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)", r"<i>\1</i>", text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', text)
+
+    for idx, block in enumerate(code_blocks):
+        text = text.replace(f"@@CODEBLOCK{idx}@@", block)
+    for idx, code in enumerate(inline_codes):
+        text = text.replace(f"@@INLINECODE{idx}@@", code)
+
+    return text
+
+
+async def send_formatted(message, text: str):
+    """Kirim pesan dalam format HTML dan render tabel Markdown sebagai foto PNG."""
+    clean_text, table_paths = await asyncio.to_thread(extract_table_images, text)
+
+    for i in range(0, len(clean_text), 4000):
+        chunk = clean_text[i : i + 4000]
         try:
-            await bot.send_chat_action(chat_id, constants.ChatAction.TYPING)
-        except Exception:  # noqa: BLE001
-            pass
+            await message.reply_text(md_to_telegram_html(chunk), parse_mode=constants.ParseMode.HTML)
+        except Exception as e:  # noqa: BLE001
+            log.warning("HTML parse failed, fallback to plain text: %s", e)
+            await message.reply_text(chunk)
+
+    for path in table_paths:
         try:
-            await asyncio.wait_for(stop.wait(), timeout=4)
-        except asyncio.TimeoutError:
-            pass
-
-
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Halo! Aku asisten AI kamu di Telegram 🤖\n\n"
-        "Tanya apa aja — aku otomatis nyari info terkini di web kalau perlu, "
-        "dan aku inget konteks obrolan kita.\n\n"
-        "/reset — hapus ingatan obrolan ini",
-        parse_mode=constants.ParseMode.MARKDOWN,
-    )
-
-
-async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    uid = update.effective_user.id if update.effective_user else 0
-    # In groups the memory is shared, so only admins may wipe it.
-    if chat.type in ("group", "supergroup") and not is_admin(uid):
-        await update.message.reply_text("🔒 Di grup, /reset hanya bisa dilakukan admin.")
-        return
-    db_reset(chat.id)
-    await update.message.reply_text("Oke, ingatan obrolan kita udah aku hapus. \U0001f9f9")
+            with open(path, "rb") as f:
+                await message.reply_photo(photo=f)
+        except Exception as e:  # noqa: BLE001
+            log.warning("failed to send table image: %s", e)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 async def send_image(bot, chat_id, ref, caption=None):
-    """Send an image (local path or http(s) URL) as a photo; for local files fall
-    back to sending as a document. Web URLs that fail are skipped quietly."""
     is_url = isinstance(ref, str) and ref.startswith(("http://", "https://"))
     try:
         if is_url:
@@ -1222,8 +1785,6 @@ async def send_image(bot, chat_id, ref, caption=None):
 
 
 async def send_media_list(bot, chat_id, media):
-    """Send a (ref, caption) list from generate_reply: images as photos, generated
-    documents (txt/docx/pptx/pdf) as files."""
     for ref, caption in media:
         ext = os.path.splitext(ref)[1].lower() if isinstance(ref, str) else ""
         if ext in DOC_EXTS:
@@ -1236,6 +1797,19 @@ async def send_media_list(bot, chat_id, media):
             await send_image(bot, chat_id, ref, caption)
 
 
+# ----------------------------- Telegram Handlers -----------------------------
+async def keep_typing(bot, chat_id, stop: asyncio.Event):
+    while not stop.is_set():
+        try:
+            await bot.send_chat_action(chat_id, constants.ChatAction.TYPING)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=4)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     chat_id = chat.id
@@ -1243,8 +1817,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw = msg.text or ""
     bot_un = getattr(context.bot, "username", None)
 
-    # In groups, only respond when the bot is addressed (mentioned or replied-to);
-    # otherwise stay silent so we don't spam ordinary chatter.
     is_group = chat.type in ("group", "supergroup")
     mentioned = bool(bot_un and re.search(rf"@{re.escape(bot_un)}\b", raw, re.IGNORECASE))
     replied_to_bot = bool(
@@ -1255,21 +1827,18 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_group and not (mentioned or replied_to_bot):
         return
 
-    # Strip the bot's @mention so the model sees a clean question.
-    text = raw
-    if bot_un:
-        text = re.sub(rf"@{re.escape(bot_un)}\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(rf"@{re.escape(bot_un)}\b", "", raw, flags=re.IGNORECASE) if bot_un else raw
     text = text.strip()
     if not text:
-        if raw.strip():  # addressed the bot with no actual question
+        if raw.strip():
             await msg.reply_text("Ya? Ada yang bisa aku bantu? 🙂")
         return
 
     stop = asyncio.Event()
     typing = asyncio.create_task(keep_typing(context.bot, chat_id, stop))
-    images = []
+    media = []
     try:
-        reply, images = await generate_reply(chat_id, text)
+        reply, media = await generate_reply(chat_id, text)
     except Exception as e:  # noqa: BLE001
         log.exception("error while generating reply")
         reply = f"Maaf, ada error: {e}"
@@ -1277,17 +1846,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stop.set()
         await typing
 
-    # Telegram hard-limits messages to 4096 chars; split safely.
-    for i in range(0, len(reply), 4000):
-        await update.message.reply_text(reply[i : i + 4000])
-
-    # Show any images/documents (web image-search, diagrams, generated docs).
-    await send_media_list(context.bot, chat_id, images)
+    await send_formatted(update.message, reply)
+    await send_media_list(context.bot, chat_id, media)
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Photo sent normally (compressed, not as a file) -> vision: the model looks at
-    it directly (base64) instead of just OCR'ing text out of it."""
     chat = update.effective_chat
     chat_id = chat.id
     msg = update.message
@@ -1304,9 +1867,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_group and not (mentioned or replied_to_bot):
         return
 
-    text = caption
-    if bot_un:
-        text = re.sub(rf"@{re.escape(bot_un)}\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(rf"@{re.escape(bot_un)}\b", "", caption, flags=re.IGNORECASE) if bot_un else caption
     text = text.strip() or "Jelasin/deskripsikan gambar ini."
 
     try:
@@ -1317,7 +1878,6 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     b64 = base64.b64encode(bytes(raw)).decode()
 
-    # Save to disk too so edit_gambar can operate on it later in this chat.
     try:
         os.makedirs(STAGING_DIR, exist_ok=True)
         photo_path = os.path.join(STAGING_DIR, f"upload_{chat_id}_{int(time.time())}_{uuid.uuid4().hex[:6]}.jpg")
@@ -1339,12 +1899,145 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stop.set()
         await typing
 
-    for i in range(0, len(reply), 4000):
-        await update.message.reply_text(reply[i : i + 4000])
+    await send_formatted(update.message, reply)
     await send_media_list(context.bot, chat_id, media)
 
 
-MD = constants.ParseMode.MARKDOWN
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    chat_id = chat.id
+    msg = update.message
+    voice = msg.voice or msg.audio
+    if not voice:
+        return
+
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    audio_path = os.path.join(STAGING_DIR, f"voice_{chat_id}_{int(time.time())}.ogg")
+
+    stop = asyncio.Event()
+    typing = asyncio.create_task(keep_typing(context.bot, chat_id, stop))
+    media = []
+    try:
+        tg_file = await voice.get_file()
+        await tg_file.download_to_drive(audio_path)
+
+        transcript = await transcribe_audio(audio_path)
+        if not transcript:
+            reply = "⚠️ Maaf, suara tidak terdengar jelas untuk ditranskrip."
+        else:
+            log.info("chat %s voice transcript: %s", chat_id, transcript)
+            reply, media = await generate_reply(chat_id, transcript)
+            reply = f"🎙️ _{transcript}_\n\n{reply}"
+    except Exception as e:  # noqa: BLE001
+        log.exception("error while handling voice note")
+        reply = f"Maaf, gagal memproses pesan suara: {e}"
+    finally:
+        stop.set()
+        await typing
+        try:
+            os.remove(audio_path)
+        except OSError:
+            pass
+
+    await send_formatted(update.message, reply)
+    await send_media_list(context.bot, chat_id, media)
+
+
+async def ingest_chat_doc(chat_id, path, name, max_chunks=CHATDOC_MAX_INGEST):
+    text = await asyncio.to_thread(doc_extract.extract, path)
+    text = text or ""
+    chunks = doc_extract.chunk_text(text)[:max_chunks]
+    rows = []
+    for idx, ch in enumerate(chunks):
+        emb = await embed(ch, task="document")
+        if emb is not None:
+            rows.append((idx, ch, emb.tobytes()))
+    db_add_chat_doc(chat_id, name, rows)
+    return len(rows), len(text.strip())
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    doc = msg.document if msg else None
+    if doc is None:
+        return
+    chat_id = update.effective_chat.id
+    fname = doc.file_name or "dokumen"
+    ext = os.path.splitext(fname)[1].lower()
+    if ext not in SUPPORTED_UPLOAD:
+        await msg.reply_text(
+            f"⚠️ Tipe file {ext or '?'} belum didukung.\n"
+            "Didukung: PDF, Word, PowerPoint, Excel, txt, md, gambar (png/jpg)."
+        )
+        return
+    if doc.file_size and doc.file_size > MAX_UPLOAD_MB * 1024 * 1024:
+        await msg.reply_text(
+            f"⚠️ File terlalu besar (~{doc.file_size // (1024 * 1024)} MB). "
+            f"Batas upload via bot ~{MAX_UPLOAD_MB} MB."
+        )
+        return
+
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    uid = update.effective_user.id if update.effective_user else 0
+    staged = os.path.join(STAGING_DIR, f"{uid}_{int(time.time())}_{fname}")
+    try:
+        tg_file = await doc.get_file()
+        await tg_file.download_to_drive(staged)
+    except Exception as e:  # noqa: BLE001
+        await msg.reply_text(f"⚠️ Gagal mengunduh file: {e}")
+        return
+
+    note = await msg.reply_text(f"📄 Lagi baca *{fname}*...", parse_mode=MD)
+    try:
+        n_chunks, _ = await ingest_chat_doc(chat_id, staged, fname)
+    except Exception as e:  # noqa: BLE001
+        log.exception("chat-doc ingest failed")
+        await note.edit_text(f"⚠️ Gagal membaca file: {e}")
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
+        return
+
+    try:
+        os.remove(staged)
+    except OSError:
+        pass
+
+    if n_chunks == 0:
+        await note.edit_text(
+            f"⚠️ Aku belum bisa menarik teks dari *{fname}* "
+            "(mungkin gambar tanpa teks atau filenya kosong).",
+            parse_mode=MD,
+        )
+        return
+
+    await note.edit_text(
+        f"📄 *{fname}* udah kebaca ({n_chunks} potongan).\n"
+        "Mau dirangkum atau ada yang ditanya? Tinggal tanya aja di chat ini. 🙂",
+        parse_mode=MD,
+    )
+
+
+# ----------------------------- Commands -----------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Halo! Aku asisten AI kamu di Telegram 🤖\n\n"
+        "Tanya apa aja — aku otomatis nyari info terkini di web kalau perlu, "
+        "dan aku inget konteks obrolan kita.\n\n"
+        "/reset — hapus ingatan obrolan ini",
+        parse_mode=MD,
+    )
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    uid = update.effective_user.id if update.effective_user else 0
+    if chat.type in ("group", "supergroup") and not is_admin(uid):
+        await update.message.reply_text("🔒 Di grup, /reset hanya bisa dilakukan admin.")
+        return
+    db_reset(chat.id)
+    await update.message.reply_text("Oke, ingatan obrolan kita udah aku hapus. 🧹")
 
 
 async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1396,9 +2089,7 @@ async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     target = update.message.reply_to_message
     if not target or not target.from_user:
-        await update.message.reply_text(
-            "ℹ️ Reply ke pesan orang yang mau dicek, lalu ketik /whois."
-        )
+        await update.message.reply_text("ℹ️ Reply ke pesan orang yang mau dicek, lalu ketik /whois.")
         return
     u = target.from_user
     uname = f"@{u.username}" if u.username else "(tidak ada)"
@@ -1412,115 +2103,51 @@ async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-
-
 async def cmd_restart_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only self-restart — no sudo/SSH needed. Sends itself SIGTERM (the same
-    signal `systemctl restart` sends), which PTB handles as a graceful shutdown; since
-    the systemd unit has Restart=always, the process comes back up on its own."""
     uid = update.effective_user.id if update.effective_user else 0
     if not is_admin(uid):
         await update.message.reply_text("🔒 Perintah ini khusus *admin*.", parse_mode=MD)
         return
-    await update.message.reply_text(
-        "🔄 Restarting bot... balik online dalam beberapa detik."
-    )
+    await update.message.reply_text("🔄 Restarting bot... balik online dalam beberapa detik.")
     log.info("restart requested by admin %s via /restart_bot", uid)
 
     async def _delayed_restart():
-        await asyncio.sleep(1)  # let the reply above actually flush to Telegram first
+        await asyncio.sleep(1)
         os.kill(os.getpid(), signal.SIGTERM)
 
     asyncio.create_task(_delayed_restart())
 
 
-async def ingest_chat_doc(chat_id, path, name, max_chunks=CHATDOC_MAX_INGEST):
-    """Extract text from an uploaded file, embed its chunks, and store them scoped to
-    this chat so the bot can answer about it. Returns (n_chunks_stored, n_chars)."""
-    text = await asyncio.to_thread(doc_extract.extract, path)
-    text = text or ""
-    chunks = doc_extract.chunk_text(text)[:max_chunks]
-    rows = []
-    for idx, ch in enumerate(chunks):
-        emb = await embed(ch, task="document")
-        if emb is not None:
-            rows.append((idx, ch, emb.tobytes()))
-    db_add_chat_doc(chat_id, name, rows)
-    return len(rows), len(text.strip())
+def _ago(ts):
+    s = int(time.time() - ts)
+    if s < 60:
+        return "baru aja"
+    if s < 3600:
+        return f"{s // 60} mnt lalu"
+    if s < 86400:
+        return f"{s // 3600} jam lalu"
+    return f"{s // 86400} hari lalu"
 
 
-async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Anyone may upload a file -> the bot reads it (extract + embed) so it can be
-    queried/summarized in this chat."""
-    msg = update.message
-    doc = msg.document if msg else None
-    if doc is None:
-        return
-    chat_id = update.effective_chat.id
-    fname = doc.file_name or "dokumen"
-    ext = os.path.splitext(fname)[1].lower()
-    if ext not in SUPPORTED_UPLOAD:
-        await msg.reply_text(
-            f"⚠️ Tipe file {ext or '?'} belum didukung.\n"
-            "Didukung: PDF, Word, PowerPoint, Excel, txt, md, gambar (png/jpg)."
-        )
-        return
-    if doc.file_size and doc.file_size > MAX_UPLOAD_MB * 1024 * 1024:
-        await msg.reply_text(
-            f"⚠️ File terlalu besar (~{doc.file_size // (1024 * 1024)} MB). "
-            f"Batas upload via bot ~{MAX_UPLOAD_MB} MB."
-        )
-        return
-
-    os.makedirs(STAGING_DIR, exist_ok=True)
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id if update.effective_user else 0
-    staged = os.path.join(STAGING_DIR, f"{uid}_{int(time.time())}_{fname}")
-    try:
-        tg_file = await doc.get_file()
-        await tg_file.download_to_drive(staged)
-    except Exception as e:  # noqa: BLE001
-        await msg.reply_text(f"⚠️ Gagal mengunduh file: {e}")
+    if not is_admin(uid):
+        await update.message.reply_text("🔒 Cuma admin.")
         return
-
-    note = await msg.reply_text(f"📄 Lagi baca *{fname}*...", parse_mode=MD)
-    try:
-        n_chunks, _n_chars = await ingest_chat_doc(chat_id, staged, fname)
-    except Exception as e:  # noqa: BLE001
-        log.exception("chat-doc ingest failed")
-        await note.edit_text(f"⚠️ Gagal membaca file: {e}")
-        try:
-            os.remove(staged)
-        except OSError:
-            pass
+    rows = db_list_users()
+    if not rows:
+        await update.message.reply_text("Belum ada user yang tercatat.")
         return
-
-    if n_chunks == 0:
-        await note.edit_text(
-            f"⚠️ Aku belum bisa menarik teks dari *{fname}* "
-            "(mungkin gambar tanpa teks atau filenya kosong).",
-            parse_mode=MD,
-        )
-        try:
-            os.remove(staged)
-        except OSError:
-            pass
-        return
-
-    try:
-        os.remove(staged)
-    except OSError:
-        pass
-    await note.edit_text(
-        f"📄 *{fname}* udah kebaca ({n_chunks} potongan).\n"
-        "Mau dirangkum atau ada yang ditanya? Tinggal tanya aja di chat ini. 🙂",
-        parse_mode=MD,
-    )
+    lines = [f"👥 User yang pernah chat bot ({len(rows)}):"]
+    for tid, name, uname, last, cnt in rows:
+        who = ("@" + uname) if uname else (name or str(tid))
+        lines.append(f"• {who} — {_ago(last)} ({cnt} pesan)")
+    text = "\n".join(lines)
+    for i in range(0, len(text), 4000):
+        await update.message.reply_text(text[i : i + 4000])
 
 
-
-
-# Command menus pushed to Telegram on startup. Default scope = everyone; each admin
-# gets an extended menu in their own DM via a per-chat scope. (BotFather not needed.)
+# ----------------------------- Startup & Main -----------------------------
 USER_COMMANDS = [
     BotCommand("start", "Mulai & info bot"),
     BotCommand("ping", "Cek bot aktif"),
@@ -1552,7 +2179,6 @@ async def _set_command_menus(app):
 
 
 async def _on_startup(app):
-    # Drop any leftover staged files (older than a day) as a safety net.
     try:
         cutoff = time.time() - 86400
         if os.path.isdir(STAGING_DIR):
@@ -1566,42 +2192,12 @@ async def _on_startup(app):
 
 
 async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Runs for every update (own handler group) — records who interacted + when."""
     u = update.effective_user
     if u and not u.is_bot:
         try:
             db_touch_user(u.id, u.full_name, u.username)
         except Exception as e:  # noqa: BLE001
             log.warning("track_user failed: %s", e)
-
-
-def _ago(ts):
-    s = int(time.time() - ts)
-    if s < 60:
-        return "baru aja"
-    if s < 3600:
-        return f"{s // 60} mnt lalu"
-    if s < 86400:
-        return f"{s // 3600} jam lalu"
-    return f"{s // 86400} hari lalu"
-
-
-async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id if update.effective_user else 0
-    if not is_admin(uid):
-        await update.message.reply_text("🔒 Cuma admin.")
-        return
-    rows = db_list_users()
-    if not rows:
-        await update.message.reply_text("Belum ada user yang tercatat.")
-        return
-    lines = [f"👥 User yang pernah chat bot ({len(rows)}):"]
-    for tid, name, uname, last, cnt in rows:
-        who = ("@" + uname) if uname else (name or str(tid))
-        lines.append(f"• {who} — {_ago(last)} ({cnt} pesan)")
-    text = "\n".join(lines)
-    for i in range(0, len(text), 4000):
-        await update.message.reply_text(text[i:i + 4000])
 
 
 def main():
@@ -1624,11 +2220,12 @@ def main():
     app.add_handler(CommandHandler("whois", cmd_whois))
     app.add_handler(CommandHandler("restart_bot", cmd_restart_bot))
     app.add_handler(CommandHandler("users", cmd_users))
-    app.add_handler(TypeHandler(Update, track_user), group=-1)  # see every update, log who/when
+    app.add_handler(TypeHandler(Update, track_user), group=-1)
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-    log.info("Telegram Bot Kit starting (model=%s, polling)...", LLM_MODEL)
+    log.info("Telegram Bot Kit starting (primary=%s, fallback=%s, vision=%s)...", LLM_MODEL, FALLBACK_MODEL, VISION_MODEL)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
